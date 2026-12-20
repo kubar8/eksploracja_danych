@@ -1,0 +1,864 @@
+---
+title: "Raport"
+subtitle: "Eksploracja danych Lista 2"
+author: "Marcel Kubara"
+date: "`r format(Sys.Date(), '%d.%m.%Y')`"
+lang: pl
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    df_print: kable
+fontsize: 11pt
+geometry: margin=2.5cm
+header-includes:
+  - \setlength{\defaultaddspace}{0pt} #tabelka nie chciala współpracować
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = FALSE,
+  warning    = FALSE,
+  message    = FALSE,
+  fig.width  = 6.5,
+  fig.height = 4,
+  fig.align  = "center",
+  out.width  = "100%", 
+  dev        = "cairo_pdf" # polskie znaki na wykresach
+)
+```
+
+```{r packages}
+library(datasets)
+library(arules)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(knitr)
+library(kableExtra)
+library(titanic)
+library(cluster)
+library(MASS)
+```
+
+# Zadanie 1: Dyskretyzacja cech ciągłych
+
+## Wprowadzenie
+
+Celem zadania jest porównanie czterech metod **nienadzorowanej dyskretyzacji**
+(equal width, equal frequency, *k*-means oraz przedziały zadane ręcznie)
+zastosowanych do dwóch cech zbioru *iris* - jednej o najlepszej i jednej
+o najgorszej zdolności dyskryminacyjnej. Skuteczność każdej metody ocenię
+przez porównanie powstałych przedziałów z rzeczywistymi etykietami `Species`.
+
+```{r load-data}
+data(iris)
+iris_df <- iris
+summary(iris_df)
+```
+
+Zbiór zawiera `r nrow(iris_df)` obserwacji rozłożonych równo na trzy gatunki
+(po 50 obserwacji), 4 cechy ciągłe i 1 zmienną klasyfikującą.
+
+\newpage
+
+## Analiza dyskryminacyjna cech
+
+### Statystyki opisowe w grupach
+
+```{r group-stats}
+iris_df |>
+  pivot_longer(-Species, names_to = "Cecha", values_to = "Wartość") |>
+  group_by(Cecha, Species) |>
+  summarise(
+    średnia  = round(mean(Wartość), 2),
+    odch_std = round(sd(Wartość), 2),
+    .groups  = "drop"
+  ) |>
+  pivot_longer(c(średnia, odch_std),
+               names_to  = "Statystyka",
+               values_to = "wart") |>
+  mutate(Statystyka = factor(Statystyka,
+                             levels = c("średnia", "odch_std"))) |>
+  pivot_wider(names_from = Species, values_from = wart) |>
+  arrange(Cecha, Statystyka) |>
+  kable(caption  = "Średnie i odchylenia standardowe w gatunkach",
+        booktabs = TRUE,
+        linesep  = "") |>
+  kable_styling(latex_options = "HOLD_position") |>
+  row_spec(c(2, 4, 6), extra_latex_after = "\\addlinespace[0.5em]")
+```
+
+Już z tabeli widać, że średnie `Petal.Length` i `Petal.Width` są
+różne między gatunkami, a w `Sepal.Width` są podobne. To już pewna podpowiedź, 
+które cechy będą lepiej rozróżniać gatunki irysów.
+ 
+### Wizualizacja na wykresach
+
+Spojrzymy na rozkład każdej cechy w gatunkach z dwóch perspektyw:
+**wykresy pudełkowe** pokazują rozrzut i medianę, a **wykresy gęstości** pomogą 
+określić obszary nakładania się klas.
+
+```{r boxplots, fig.height=4.2}
+iris_df |>
+  pivot_longer(-Species, names_to = "Cecha", values_to = "Wartość") |>
+  ggplot(aes(x = Species, y = Wartość, fill = Species)) +
+  geom_boxplot(alpha = 0.75, outlier.size = 1) +
+  facet_wrap(~ Cecha, scales = "free_y") +
+  labs(title = "Rozkład cech w podziale na gatunki",
+       x = NULL, y = "Wartość [cm]") +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "none")
+```
+
+```{r density, fig.height=4.2}
+iris_df |>
+  pivot_longer(-Species, names_to = "Cecha", values_to = "Wartość") |>
+  ggplot(aes(x = Wartość, fill = Species)) +
+  geom_density(alpha = 0.5) +
+  facet_wrap(~ Cecha, scales = "free") +
+  labs(title = "Gęstości empiryczne cech w podziale na gatunki",
+       x = "Wartość [cm]", y = "Gęstość") +
+  theme_minimal(base_size = 11)
+```
+
+### Wnioski z analizy opisowej
+
+Wykresy pudełkowe i wykresy gęstości pokazują dwie skrajności:
+
+* **Najlepsza zdolność dyskryminacyjna: `Petal.Length`.**
+  Pudełka trzech gatunków są rozłączne, a krzywe gęstości tworzą trzy
+  wyraźnie odseparowane "garby". Gatunek *setosa* w ogóle nie nakłada się na
+  pozostałe, a obszar wspólny *versicolor* i *virginica* jest niewielki.
+  Cecha `Petal.Width` zachowuje się bardzo podobnie, ale dla czytelności
+  dalszych porównań wybieramy `Petal.Length`.
+
+* **Najgorsza zdolność dyskryminacyjna: `Sepal.Width`.**
+  Pudełka trzech gatunków mocno na siebie zachodzą, a krzywe gęstości
+  układają się niemal jedna na drugiej, co uniemożliwia identyfikację gatunków.
+
+```{r choose-features}
+cecha_najlepsza <- "Petal.Length"
+cecha_najgorsza <- "Sepal.Width"
+```
+
+\newpage
+
+## Dyskretyzacja nienadzorowana
+
+Liczbę kategorii ustalam zgodnie z liczbą klas: $K = 3$. Zastosowane zostaną 
+cztery warianty funkcji `arules::discretize()`:
+
+| Wariant         | Argument funkcji `discretize()`           |
+|-----------------|-------------------------------------------|
+| Equal width     | `method = "interval"`                     |
+| Equal frequency | `method = "frequency"`                    |
+| *k*-means       | `method = "cluster"`                      |
+| Ręczne progi    | `method = "fixed", breaks = c(...)`       |
+
+### Dobór ręcznych progów
+
+Progi dla wariantu *fixed* najlepiej wybrać patrząc na wykresy gęstości z poprzedniej
+sekcji tak, żeby cięcia trafiały w doliny gęstości oddzielające klasy.
+
+```{r manual-breaks}
+breaks_najlepsza <- c(-Inf, 2.5, 4.9, Inf)
+breaks_najgorsza <- c(-Inf, 2.8, 3.2, Inf)
+
+list(Petal.Length = breaks_najlepsza,
+     Sepal.Width  = breaks_najgorsza)
+```
+
+### Funkcje pomocnicze - czym jest *purity*?
+
+```{r helpers}
+zrob_dyskretyzacje <- function(x, breaks_fixed) {
+  data.frame(
+    equal_width = discretize(x, method = "interval",  breaks = 3),
+    equal_freq  = discretize(x, method = "frequency", breaks = 3),
+    kmeans      = discretize(x, method = "cluster",   breaks = 3),
+    fixed       = discretize(x, method = "fixed",     breaks = breaks_fixed)
+  )
+}
+
+purity <- function(klastry, klasy) {
+  tab <- table(klastry, klasy)
+  sum(apply(tab, 1, max)) / sum(tab)
+}
+```
+
+Aby ocenić skuteczność podziału zastosuję miarę, którą nazwę *czystością* (purity).
+Będzie to intuicyjny sposób sprawdzenia, jak "jednorodne" są poszczególne części. 
+Otrzymuję ją w trzech krokach:
+
+1. Dla każdego przedziału (kategorii po dyskretyzacji)
+   sprawdzamy, ile obserwacji każdej klasy do niego trafiło.
+2. W każdym przedziale wskazujemy klasę najliczniejszą -
+   to "etykieta" przypisywana całemu przedziałowi.
+3. Sumuję liczebności klas większościowych ze wszystkich
+   przedziałów i dzielę przez liczbę wszystkich obserwacji.
+
+**Interpretacja wartości:**
+
+* purity $= 1$ oznacza, że każdy przedział zawiera obserwacje tylko jednej klasy,
+* purity bliska $1/3$ oznacza, że przedziały są pomieszane gatunkami
+  jak przy losowym przyporządkowaniu,
+* wartości pośrednie informują o stopniu "czystości" przedziałów.
+
+W praktyce purity to dokładnie odsetek obserwacji, które trafiłyby do właściwej
+klasy, gdybyśmy klasyfikowali je większościowo wewnątrz przedziału.
+
+### Wyniki dla cechy najlepszej (`Petal.Length`)
+
+```{r disc-best}
+disc_best <- zrob_dyskretyzacje(iris_df[[cecha_najlepsza]], breaks_najlepsza)
+
+for (m in colnames(disc_best)) {
+  cat("\n###", m, "\n")
+  print(table(Przedział = disc_best[[m]], Species = iris_df$Species))
+}
+```
+
+```{r metrics-best}
+ocena_best <- sapply(disc_best, purity, klasy = iris_df$Species)
+ocena_best <- data.frame(metoda = names(ocena_best),
+                         purity = round(ocena_best, 3),
+                         row.names = NULL)
+kable(ocena_best,
+      caption  = "Czystość przedziałów - Petal.Length",
+      booktabs = TRUE) |>
+  kable_styling(latex_options = "HOLD_position")
+```
+
+### Wyniki dla cechy najgorszej (`Sepal.Width`)
+
+```{r disc-worst}
+disc_worst <- zrob_dyskretyzacje(iris_df[[cecha_najgorsza]], breaks_najgorsza)
+
+for (m in colnames(disc_worst)) {
+  cat("\n###", m, "\n")
+  print(table(Przedział = disc_worst[[m]], Species = iris_df$Species))
+}
+```
+
+```{r metrics-worst}
+ocena_worst <- sapply(disc_worst, purity, klasy = iris_df$Species)
+ocena_worst <- data.frame(metoda = names(ocena_worst),
+                          purity = round(ocena_worst, 3),
+                          row.names = NULL)
+kable(ocena_worst,
+      caption  = "Czystość przedziałów  - Sepal.Width",
+      booktabs = TRUE) |>
+  kable_styling(latex_options = "HOLD_position")
+```
+
+\newpage
+
+## Porównanie na wykresach   
+
+### Skład gatunkowy przedziałów
+
+```{r mosaic-plots, fig.height=5.5, fig.width=6.5}
+przygotuj_dlugi <- function(disc_df, cecha) {
+  disc_df |>
+    mutate(Species = iris_df$Species) |>
+    pivot_longer(-Species, names_to = "Metoda", values_to = "Przedział") |>
+    mutate(Cecha = cecha)
+}
+
+dlugi <- bind_rows(
+  przygotuj_dlugi(disc_best,  cecha_najlepsza),
+  przygotuj_dlugi(disc_worst, cecha_najgorsza)
+)
+
+ggplot(dlugi, aes(x = Przedział, fill = Species)) +
+  geom_bar(position = "fill") +
+  facet_grid(Cecha ~ Metoda, scales = "free_x") +
+  labs(title = "Skład gatunkowy przedziałów dla każdej metody",
+       y = "Udział", x = "Przedział") +
+  scale_y_continuous(labels = scales::percent) +
+  theme_minimal(base_size = 9) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+        legend.position = "bottom")
+```
+
+Słupki jednokolorowe oznaczają, że dany przedział zawiera tylko jeden
+gatunek. Dla `Petal.Length` widać słupki niemal czyste lub wyraźnie zdominowane 
+przez jeden kolor, a dla `Sepal.Width`słupki są pomieszane, wielokolorowe.
+
+### Czystość wszystkich metod - wykres porównawczy
+
+```{r metrics-plot, fig.height=4}
+porownanie <- bind_rows(
+  ocena_best  |> mutate(cecha = "Petal.Length (najlepsza)"),
+  ocena_worst |> mutate(cecha = "Sepal.Width (najgorsza)")
+)
+
+ggplot(porownanie, aes(x = metoda, y = purity, fill = cecha)) +
+  geom_col(position = position_dodge(0.7), width = 0.6) +
+  geom_text(aes(label = purity),
+            position = position_dodge(0.7),
+            vjust = -0.3, size = 3) +
+  scale_fill_manual(values = c("steelblue", "tomato")) +
+  scale_y_continuous(limits = c(0, 1.05)) +
+  labs(title  = "Czystość dyskretyzacji: cecha najlepsza vs najgorsza",
+       x = NULL, y = "Purity", fill = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+```
+
+\newpage
+
+## Wnioski
+
+### Która metoda jest najskuteczniejsza?
+
+Dla cechy `Petal.Length` wszystkie warianty osiągają zadowalające rezultaty 
+(czystość w okollicach 0.95). 
+
+Equal width radzi sobie minimalnie gorzej od pozostałych, bo dzieli zakres mechanicznie i jeden z przedziałów łapie obserwacje z pogranicza. Equal frequency wymusza
+równoliczne kosze (po około 50 obserwacji), co przy zbiorze *iris*, w którym kwiatów
+każdego gatunku jest tyle samo, daje również dobry wynik.
+
+Dla cechy `Sepal.Width` wszystkie metody dają podobnie niskie wyniki
+(purity w okolicach 0.5-0.6). Żaden algorytm nie potrafi skompensować tego,
+że cecha *po prostu nie zawiera informacji wystarczającej do rozdzielenia
+gatunków - rozkłady wszystkich trzech klas silnie się nakładają.
+
+### Czy wyniki dla cechy najlepszej różnią się istotnie od najgorszej?
+
+**Tak, różnica jest wyraźna.** Niezależnie od wybranej metody dyskretyzacji
+czystość przeskakuje z poziomu około 0.5 (Sepal.Width) do około 0.95
+(Petal.Length).
+
+Ta różnica doprowadza do kluczowego wniosku: **dobór cechy ma znacznie
+większe znaczenie niż dobór metody dyskretyzacji**. Sprytna dyskretyzacja
+słabej cechy nie zastąpi dobrej cechy poddanej nawet najprostszemu cięciu
+na równe szerokości.
+
+### Podsumowanie
+
+1. Najlepszą cechą do separacji gatunków jest `Petal.Length` - co widać
+   po niemal rozłącznych pudełkach i odseparowanych "garbach" gęstości.
+   Najgorszą jest `Sepal.Width`, której rozkłady silnie się nakładają.
+2. Dla słabej cechy żaden algorytm nie jest w stanie odtworzyć etykiet.
+3. Wybór cech to kluczowy krok w procesie dyskretyzacji.
+
+\newpage
+
+# Zadanie 2: Analiza składowych głównych (PCA)
+
+Zbiór *City Quality of Life*  zawiera 17 wskaźników
+opisujących jakość życia w 266 miastach świata. Każda cecha mierzona jest
+w jednolitej skali 0-10, gdzie wyższa wartość oznacza lepszy wynik. 
+Zbiór zawiera dodatkowo zmienne `UA_Country` i `UA_Continent`, które zostaną wykorzystane 
+tylko do interpretacji wyników. Warto zauważyć że w przypadku zmiennej `UA_Country` 
+w przypadku, gdy krajem są Stany Zjednoczone, przechowuje ona nazwę stanu, w którym
+znajduje się dane miasto.
+
+Celem analizy jest redukcja wymiaru za pomocą PCA, identyfikacja struktury
+zbioru oraz nadanie składowym sensu merytorycznego.
+
+## Wczytanie i przygotowanie danych
+
+```{r pca-load}
+ua <- read.csv("uaScoresDataFrame.csv", check.names = TRUE)
+ua$X <- NULL 
+ua$UA_Country   <- trimws(ua$UA_Country)
+ua$UA_Continent <- trimws(ua$UA_Continent)
+
+# Rozdzielamy metadane (kategoryczne) i cechy ilościowe
+ua_meta  <- ua[, c("UA_Name", "UA_Country", "UA_Continent")]
+ua_quant <- ua[, !colnames(ua) %in% c("UA_Name", "UA_Country", "UA_Continent")]
+
+cat("Liczba miast:    ", nrow(ua_quant), "\n")
+cat("Liczba cech:     ", ncol(ua_quant), "\n")
+cat("Liczba braków:   ", sum(is.na(ua_quant)), "\n")
+```
+
+Zbiór ma `r nrow(ua_quant)` obserwacji, `r ncol(ua_quant)` cech ilościowych
+i nie zawiera braków danych, a więc można przejść do analizy.
+
+## Czy potrzebna jest standaryzacja?
+
+Wszystkie cechy są w tej samej skali 0-10, więc mogłoby się wydawać, że
+standaryzacja nie jest konieczna. Trzeba jednak jeszcze sprawdzić, czy
+wariancje cech są porównywalne. Jeśli któraś dominuje, może zniekształcić wyniki.
+
+```{r pca-variances}
+wariancje <- sapply(ua_quant, var) |> sort(decreasing = TRUE) |> round(2)
+data.frame(Cecha = names(wariancje), Wariancja = wariancje, row.names = NULL) |>
+  kable(caption  = "Wariancje cech ilościowych (od największej)",
+        booktabs = TRUE) |>
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+```{r pca-boxplots-raw, fig.height=4.5}
+ua_quant |>
+  pivot_longer(everything(), names_to = "Cecha", values_to = "Wartość") |>
+  ggplot(aes(x = reorder(Cecha, Wartość, FUN = median), y = Wartość)) +
+  geom_boxplot(fill = "#5DADE2", alpha = 0.85, outlier.size = 0.7) +
+  coord_flip() +
+  labs(title = "Rozkłady cech ilościowych - dane surowe",
+       x = NULL, y = "Wartość (skala 0-10)") +
+  theme_minimal(base_size = 10)
+```
+
+Stosunek największej do najmniejszej wariancji wynosi około **3:1** (6.51
+dla `Venture.Capital` vs  2.2 dla `Healthcare`). Wykresy pudełkowe potwierdzają to
+graficznie. Cechy takie jak `Venture.Capital`, `Education` czy `Environmental.Quality`
+mają wyraźnie szersze pudełka niż np. `Commute`, `Outdooes` czy `Healthcare`.
+Różnica nie jest dramatyczna, ale bez standaryzacji cechy
+o większym rozrzucie nieproporcjonalnie wpłynęłyby na pierwsze składowe.
+**Stosujemy więc standaryzację** (`scale. = TRUE` w `prcomp()`), żeby każda
+cecha miała równy wpływ w analizie.
+
+## Wyznaczenie składowych głównych
+
+```{r pca-fit}
+pca <- prcomp(ua_quant, center = TRUE, scale. = TRUE)
+```
+
+```{r pca-boxplots-pc, fig.height=4.5}
+as.data.frame(pca$x) |>
+  pivot_longer(everything(), names_to = "PC", values_to = "Wartość") |>
+  mutate(PC = factor(PC, levels = paste0("PC", seq_len(ncol(pca$x))))) |>
+  ggplot(aes(x = PC, y = Wartość)) +
+  geom_boxplot(fill = "#5DADE2", alpha = 0.85, outlier.size = 0.7) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  labs(title = "Rozrzut składowych głównych",
+       x = NULL, y = "Wartość składowej") +
+  theme_minimal(base_size = 10) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+Na wykresie pudełkowym od razu widać charakterystyczną właśność PCA: 
+**kolejne składowe mają malejący rozrzut**. PC1 ma najszersze pudełko, 
+każda następna składowa coraz węższe, a wartości dalszych zmiennych skupiają się 
+w wąskim przedziale wokół zera.
+
+## Wektory ładunków - interpretacja PC1, PC2 i PC3
+
+```{r pca-loadings}
+loadings <- round(pca$rotation[, 1:3], 3)
+kable(loadings,
+      caption  = "Wektory ładunków dla pierwszych trzech składowych głównych",
+      booktabs = TRUE) |>
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+Pamiętając, że w naszym zbiorze wyższy wynik cechy zawsze oznacza lepszy
+stan rzeczy (wyższy `Cost of Living` = taniej, wyższy `Housing` = łatwiej
+o mieszkanie itd.), można nadać składowym konkretną interpretację:
+
+* **PC1 - Koszty vs Rozwój i standard życia** Zmienne o największych dodatnich
+  ładunkach to `Housing` oraz `Cost of Living`. Ujemne wartości przyjmują `Education`,
+  `Business Freedom`, `Environmental Quality`, `Healthcare` oraz `Internet Access`. 
+  Wzrost PC1 oznacza zatem miasto o niższych kosztach życia, ale z niskim poziomem
+  publicznych i infrastruktury.
+
+* **PC2 - Stabilność i bezpieczeństwo vs. Dynamika i rozwój** W wartościach dodatnich
+  dominują `Tolerance`, `Safety`, `Environmental Quality`, natomiast w ujemnych 
+  wartościach przeważają `Venture Capital`, `Startups`, `Leisure & Culture`.
+  Wysokie PC2 to miasto bezpieczne, spokojne i czyste, a niskie PC2
+  oznacza miasto dynamiczne biznesowo, dające możliwości na inwestycje i rozwój.
+
+* **PC3 - Codzienna wygoda i dostępność** Tutaj w wartościach dodatnich 
+  zdecydowanie przeważa `Economy`, podczas gdy wartości ujemne przyjmują
+  `Commute`, `Travel Connectivity`, `Safety`. Wysoka wartość ujemna tej zmiennej
+  będzie więc oznaczać miasto skomunikowane zarówno wewnętrznie jak i zewnętrznie.
+
+Należy pamiętać, że **znaki ładunków są arbitralne**. Istotny jest **wzór
+ładunków**, czyli jakie cechy idą w tym samym kierunku, a jakie w przeciwnym.
+
+## Wariancja wyjaśniona przez składowe
+
+```{r pca-variance-explained}
+var_expl <- pca$sdev^2 / sum(pca$sdev^2)
+cum_var  <- cumsum(var_expl)
+n_pc_80  <- which(cum_var >= 0.80)[1]
+n_pc_90  <- which(cum_var >= 0.90)[1]
+
+data.frame(
+  PC          = paste0("PC", seq_along(var_expl)),
+  Wariancja   = round(var_expl, 3),
+  Skumulowana = round(cum_var,  3)
+) |>
+  kable(caption  = "Wariancja wyjaśniona przez kolejne składowe",
+        booktabs = TRUE) |>
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+```{r pca-scree, fig.height=4}
+data.frame(
+  PC_num     = seq_along(var_expl),
+  Variance   = var_expl,
+  Cumulative = cum_var
+) |>
+  ggplot(aes(x = PC_num)) +
+  geom_col(aes(y = Variance), fill = "#5DADE2", alpha = 0.85) +
+  geom_line(aes(y = Cumulative), color = "tomato", linewidth = 0.8) +
+  geom_point(aes(y = Cumulative), color = "tomato", size = 2) +
+  geom_hline(yintercept = c(0.8, 0.9), linetype = "dashed",
+             color = "gray40", linewidth = 0.4) +
+  annotate("text", x = ncol(pca$x), y = 0.82, label = "80%",
+           hjust = 1, size = 3, color = "gray30") +
+  annotate("text", x = ncol(pca$x), y = 0.92, label = "90%",
+           hjust = 1, size = 3, color = "gray30") +
+  scale_x_continuous(breaks = seq_along(var_expl),
+                     labels = paste0("PC", seq_along(var_expl))) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1.02)) +
+  labs(title = "Wariancja poszczególnych zmiennych i wariancja skumulowana",
+       x = NULL, y = "Udział wariancji") +
+  theme_minimal(base_size = 10) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+Z wykresu i tabeli wariancji można zauważyć:
+
+* PC1 sama wyjaśnia **`r round(var_expl[1] * 100, 1)`%** wariancji,
+  PC2 dodaje **`r round(var_expl[2] * 100, 1)`%**, PC3 jeszcze
+  **`r round(var_expl[3] * 100, 1)`%**. Trzy pierwsze składowe odpowiadają więc za
+  **`r round(cum_var[3] * 100, 1)`%** całkowitej zmienności.
+* Do wyjaśnienia **80%** wariancji potrzeba **`r n_pc_80`** pierwszych
+  składowych.
+* Do wyjaśnienia **90%** wariancji potrzeba **`r n_pc_90`** pierwszych
+  składowych.
+
+Wykres pokazuje płynnny spadek wariancji.
+Oznacza to, że każda z kilku pierwszych składowych wnosi coś istotnego.
+
+## Wizualizacja 2D - PC1 vs PC2
+
+```{r pca-scatter, fig.height=5}
+library(ggrepel)  # podpisy outlierów
+
+scores <- as.data.frame(pca$x[, 1:2])
+scores$UA_Name      <- ua_meta$UA_Name
+scores$UA_Country   <- ua_meta$UA_Country
+scores$UA_Continent <- ua_meta$UA_Continent
+scores$dist         <- sqrt(scores$PC1^2 + scores$PC2^2)
+
+# Top 10 miast najbardziej oddalonych od centrum
+outliers <- scores |> arrange(desc(dist)) |> head(10)
+
+ggplot(scores, aes(PC1, PC2, color = UA_Continent)) +
+  geom_point(alpha = 0.7, size = 1.8) +
+  geom_text_repel(data = outliers, aes(label = UA_Name),
+                  size = 2.8, max.overlaps = 20,
+                  show.legend = FALSE,
+                  box.padding = 0.4, segment.color = "gray60") +
+  labs(title = "Miasta w przestrzeni dwóch pierwszych składowych głównych",
+       x = paste0("PC1 (", round(var_expl[1] * 100, 1), "%)"),
+       y = paste0("PC2 (", round(var_expl[2] * 100, 1), "%)"),
+       color = "Kontynent") +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "bottom")
+```
+
+```{r pca-outliers-table}
+outliers |>
+  dplyr::select(UA_Name, UA_Country, UA_Continent, PC1, PC2) |>
+  mutate(across(c(PC1, PC2), \(x) round(x, 2))) |>
+  kable(caption  = "Miasta najbardziej oddalone od środka chmury punktów",
+        booktabs = TRUE,
+        col.names = c("Miasto", "Kraj", "Kontynent", "PC1", "PC2")) |>
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+Na wykresie rozrzutu widać **kilka ciekawych grup**:
+
+* **Lewy dolny róg** (niskie PC1, niskie PC2) - tutaj znajdują się **globalne
+  metropolie innowacji** takie jak Londyn, Nowy Jork, San Francisco, Paryż, Los Angeles.
+  Charakteryzują się one dynamicznym tempem rozwoju, dużym dostępnym kapitałem 
+  inwestycyjnym, wolnością biznesową, a także wysokim poziomem edukacji.
+  
+* **Lewy górny róg** (niskie PC1, wysokie PC2) - w okolicach tego rogu przeważają
+  **rozwinięte miasta europejskie**, które nie dorównują globalnym stolicom tempem życia,
+  ale nadrabiają to bezpieczeństwem, tolerancją i czystym środowiskiem.
+  
+* **Prawy skraj wykresu** (wysokie PC1) - w tym miejscu swoje miejsce mają 
+  **bardzo szybko rozwijające się metropolie z problemami strukturalnymi** takie jak
+  Caracas, Lagos czy Kair, gdzie poziom usług publicznych jest ogólnie bardzo niski.
+  
+* **Prawy dół wykresu** (średnie PC1, bardzo niskie PC2) - w tej okolicy dominują
+  **duże miasta azjatyckie** takie jak Delhi. To miasta największych kontrastów z jednej
+  strony borykające się z problemami miast z poprzedniej grupy, ale z drugiej strony
+  rozwijające się tempem największych amerykańskich i europejskich metropolii.
+
+Wykres obrazuje zatem różnice między rozwiniętym, drogim Zachodem a regionami rozwijającymi się, w których miasta takie jak Lagos czy Caracas wyznaczają ekstrema braków infrastrukturalnych. Oś pionowa ujawnia z kolei koszt dynamizmu: potęgi innowacji, jak Londyn, Nowy Jork czy Delhi, zyskują ogromny potencjał biznesowy, ale tracą na bezpieczeństwie i spokoju w porównaniu do stabilnych metropolii Europy.
+
+## Biplot i analiza korelacji
+
+```{r pca-biplot, fig.height=6}
+scores_bp   <- as.data.frame(pca$x[, 1:2])
+loadings_bp <- as.data.frame(pca$rotation[, 1:2])
+loadings_bp$variable <- rownames(loadings_bp)
+
+arrow_scale <- 0.85 * min(
+  max(abs(scores_bp$PC1)) / max(abs(loadings_bp$PC1)),
+  max(abs(scores_bp$PC2)) / max(abs(loadings_bp$PC2))
+)
+
+ggplot() +
+  geom_point(data = scores_bp, aes(PC1, PC2),
+             alpha = 0.35, color = "gray50", size = 1.2) +
+  geom_segment(data = loadings_bp,
+               aes(x = 0, y = 0,
+                   xend = PC1 * arrow_scale,
+                   yend = PC2 * arrow_scale),
+               arrow = arrow(length = unit(0.18, "cm")),
+               color = "tomato", linewidth = 0.4) +
+  geom_text_repel(data = loadings_bp,
+                  aes(x = PC1 * arrow_scale,
+                      y = PC2 * arrow_scale,
+                      label = variable),
+                  color = "tomato", size = 2.8,
+                  segment.color = "gray80",
+                  box.padding = 0.3, max.overlaps = 20) +
+  labs(title = "Biplot PCA - punkty (miasta) i ładunki (zmienne)",
+       x = paste0("PC1 (", round(var_expl[1] * 100, 1), "%)"),
+       y = paste0("PC2 (", round(var_expl[2] * 100, 1), "%)")) +
+  theme_minimal(base_size = 10)
+```
+
+Na powyższym wykresie korelacje między cechami odczytuje się z **kątów między strzałkami**:
+strzałki w tym samym kierunku oznaczają cechy dodatnio skorelowane, prostopadłe
+- nieskorelowane, a przeciwne - ujemnie skorelowane. Porównujemy wnioski
+z biplotu z rzeczywistą macierzą korelacji:
+
+```{r pca-corrplot, fig.height=5.5}
+cor_mat <- cor(ua_quant)
+cor_df  <- as.data.frame(as.table(cor_mat))
+colnames(cor_df) <- c("V1", "V2", "korelacja")
+
+ggplot(cor_df, aes(V1, V2, fill = korelacja)) +
+  geom_tile(color = "white", linewidth = 0.2) +
+  geom_text(aes(label = sprintf("%.2f", korelacja)), size = 2) +
+  scale_fill_gradient2(low = "steelblue", mid = "white", high = "tomato",
+                       midpoint = 0, limits = c(-1, 1)) +
+  labs(title = "Macierz korelacji cech ilościowych",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 9) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "right")
+```
+
+Najsilniejsze pary skorelowane dodatnio, czyli te widoczne jako równolegle ułożone
+strzałki na biplocie i czerwone kafelki w macierzy:
+
+* `Startups` $\leftrightarrow$ `Venture.Capital` ($r = 0.80$) - obie te cechy
+  silnie ładują się dodatnio na PC2,
+* `Housing` $\leftrightarrow$ `Cost.of.Living` ($r = 0.79$) - obie ujemnie
+  na PC1, blisko siebie na biplocie,
+* `Business.Freedom` $\leftrightarrow$ `Education` ($r = 0.76$),
+* `Business.Freedom` $\leftrightarrow$ `Environmental.Quality` ($r \= 0.71$),
+* `Education` $\leftrightarrow$ `Healthcare` ($r = 0.61$).
+
+To w zasadzie wszystko cechy "rozwojowe", które na wykresie tworzą wiązkę
+strzałek skierowanych w lewo (ujemne PC1). Z kolei `Housing` i `Cost.of.Living`
+mają strzałki skierowane w prawo - ujemnie skorelowane z grupą rozwojową, co
+w macierzy widać jako niebieskie kafelki (np. `Housing` $\leftrightarrow$
+`Education`: $r \approx -0.55$). Wnioski z wykresu i macierzy korelacji są zatem
+**w pełni spójne**.
+
+## Wnioski końcowe
+
+```{r pca-final-numbers, include=FALSE}
+pc12_var <- round(sum(var_expl[1:2]) * 100, 1)
+pc13_var <- round(sum(var_expl[1:3]) * 100, 1)
+```
+
+1. **Standaryzacja okazała się istotna.** Mimo wspólnej skali 0-10 wariancje
+   cech różniły się ok. 3-krotnie. Bez standaryzacji cechy o większym
+   rozrzucie zdominowałyby pierwsze składowe, co skomplikowałoby interpretację.
+
+2. **Trzy pierwsze składowe mają wyraźną interpretację merytoryczną**
+   i wyjaśniają łącznie `r pc13_var`% zmienności.
+
+3. **Do wyjaśnienia 80% wariancji potrzeba `r n_pc_80` składowych, a do 90%
+   `r n_pc_90`.** Redukcja jest umiarkowana, co odzwierciedla brak jednego 
+   dominującego wymiaru w danych.
+
+4. **Wizualizacja 2D ujawnia podziały.** Już dwie pierwsze
+   składowe wystarczają, żeby zobaczyć podział na
+   miasta z krajów rozwiniętych (Europa, Ameryka Północna)
+   i rozwijających się (Afryka, Ameryka Południowa, większość Azji).
+
+5. **Dwuwykres zgadza się z macierzą korelacji.** Kierunki strzałek na wykresie
+    zgadzają się z wartościami współczynników korelacji. Dwuwykres jest więc
+    wygodnym narzędziem do szybkiego rozpoznawania struktury korelacyjnej
+    zbioru wielowymiarowego.
+    
+\newpage
+
+# Zadanie 3: Skalowanie wielowymiarowe (MDS)
+
+W zadaniu wykorzystuję zbiór `titanic_train` z pakietu `titanic`, opisujący 891 pasażerów Titanica. Celem jest redukcja wymiaru metodą skalowania wielowymiarowego oraz weryfikacja, czy uzyskana reprezentacja odzwierciedla strukturę grup wyznaczoną przez zmienną `Survived`, `Sex` lub `Pclass`.
+
+## Przygotowanie danych
+
+Wczytuję zbiór i sprawdzam typy zmiennych. Zmienne kategoryczne i porządkowe poddaję konwersji: `Survived`, `Sex`, `Embarked` jako czynniki nominalne; `Pclass` jako czynnik uporządkowany (klasa 1 < 2 < 3 w sensie rang). Usuwam identyfikatory pasażerów (`PassengerId`, `Name`, `Ticket`, `Cabin`).
+
+```{r prep-data, echo=FALSE}
+data("titanic_train", package = "titanic")
+df <- titanic_train
+
+df$Survived <- as.factor(df$Survived)
+df$Pclass   <- as.ordered(df$Pclass)
+df$Sex      <- as.factor(df$Sex)
+df$Embarked <- as.factor(df$Embarked)
+
+levels(df$Embarked)[levels(df$Embarked) == ""] <- NA
+
+df <- df[, !names(df) %in% c("PassengerId", "Name", "Ticket", "Cabin")]
+
+na_tab <- data.frame(
+  Zmienna = names(df),
+  `Liczba NA` = sapply(df, function(x) sum(is.na(x))),
+  check.names = FALSE,
+  row.names = NULL
+)
+
+kable(na_tab, booktabs = TRUE,
+      caption = "Liczba braków danych w poszczególnych zmiennych") %>%
+  kable_styling(latex_options = c("HOLD_position"))
+```
+
+Braki danych występują głównie w `Age` (177 razy, ok. 20%) oraz w `Embarked` (2 razy). Ponieważ dla MDS potrzebna jest pełna macierz odmienności, wziąłem pod uwagę jedynie kompletne dane. Strata jest akceptowalna, a dzięki można wziąć pod uwagę tylko kompletne i prawdziwe informacje. Następnie wyodrębniłem zmienną grupującą `Survived` — użyję jej jedynie do interpretacji wyników.
+
+```{r clean-data, echo=FALSE}
+df_clean <- df[complete.cases(df), ]
+
+survived <- df_clean$Survived
+df_features <- df_clean[, !names(df_clean) %in% "Survived"]
+
+dup_idx     <- duplicated(df_features)
+df_features <- df_features[!dup_idx, ]
+df_clean    <- df_clean[!dup_idx, ]
+
+n_obs <- nrow(df_clean)
+n_dup <- sum(dup_idx)
+```
+
+Po usunięciu rekordów niekompletnych pozostało `r nrow(df) - sum(!complete.cases(df))` braków, co dało zbiór roboczy o liczebności **`r n_obs + n_dup`**. Dodatkowo usunięto **`r n_dup`** rekordów będących dokładnymi duplikatami w przestrzeni cech (wymóg `isoMDS`: odległości muszą być dodatnie). Ostatecznie analiza objęła **`r n_obs`** pasażerów.
+
+## Macierz odmienności i  niemetryczny MDS
+
+Dane mają mieszany charakter, gdyż zawierają różne rodzaje zmiennych. Wyklucza to bezpośrednie zastosowanie metryki euklidesowej. Naturalnym wyborem jest **miara odmienności Gowera**, która dla każdego typu zmiennej stosuje adekwatną miarę cząstkową, a następnie uśrednia je do wartości w $[0,1]$.
+
+```{r mds, echo=FALSE, cache=TRUE}
+gower_dist <- daisy(df_features, metric = "gower")
+
+gower_mat <- as.matrix(gower_dist)
+diag(gower_mat) <- NA
+min_d <- min(gower_mat, na.rm = TRUE)
+
+set.seed(123)
+mds_nm <- isoMDS(gower_dist, k = 2, trace = FALSE)
+stress_pct <- mds_nm$stress
+```
+
+MDS zakończył iteracje ze **stress** równym **`r round(stress_pct, 2)` %**, co oznacza, że dwuwymiarowa reprezentacja oddaje strukturę odmienności w sposób użyteczny, choć z pewną utratą informacji.
+
+```{r shepard, echo=FALSE, fig.width=6.5, fig.height=4.2, fig.cap="Diagram Sheparda dla niemetrycznego MDS w 2D."}
+shep <- Shepard(gower_dist, mds_nm$points)
+
+par(mar = c(4.2, 4.2, 2.5, 1))
+plot(shep$x, shep$y,
+     pch = 20, cex = 0.35, col = adjustcolor("steelblue", alpha.f = 0.35),
+     xlab = "Odmienność Gowera (oryginalna)",
+     ylab = "Odległość w przestrzeni 2D",
+     main = "Diagram Sheparda")
+lines(shep$x, shep$yf, type = "S", col = "firebrick", lwd = 2)
+legend("topleft", legend = c("pary obserwacji", "regresja izotoniczna"),
+       col = c("steelblue", "firebrick"), pch = c(20, NA), lty = c(NA, 1),
+       lwd = c(NA, 2), bty = "n", cex = 0.85)
+```
+
+**Co diagram mówi o wiarygodności wizualizacji?**
+
+Trzy aspekty diagramu wymagają uwagi:
+
+1. **Rozrzut punktów wokół linii schodkowej.** Im węższa chmura punktów, tym mniej informacji utraciliśmy w projekcji. Na otrzymanym diagramie chmura jest dość wąska w okolicach niskich odmienności, lecz wyraźnie się rozszerza dla średnich wartości. Oznacza to, że pary pasażerów bliskich sobie w sensie Gowera są wiernie odwzorowane na wykresie 2D, ale dla par średnio odległych sąsiedztwo na płaszczyźnie nie zawsze odpowiada rzeczywistości.
+
+2. **Kształt linii schodkowej.** Jest ona monotonicznie rosnąca — nie ma odcinków gwałtownie płaskich, co byłoby sygnałem, że pewne zakresy odmienności zostały spłaszczone do punktu. 
+
+3. **Wartość stress.** Stress = `r round(stress_pct, 1)` % oznacza, że projekcja zachowuje globalną strukturę odmienności, ale nie poszczególne odległości precyzyjnie.
+
+**Wniosek dla interpretacji wykresów rozrzutu:** można ufać identyfikacji skupisk i kierunków zróżnicowania widocznych na osi poziomej i pionowej, można wskazywać obserwacje jakościowo odstające. Nie należy natomiast wnioskować o liczbowych wartościach odległości między konkretnymi pasażerami z położenia ich punktów na wykresie.
+
+## Wizualizacja wyników
+
+```{r mds-df, echo=FALSE}
+mds_df <- data.frame(
+  Dim1     = mds_nm$points[, 1],
+  Dim2     = mds_nm$points[, 2],
+  Survived = df_clean$Survived,
+  Sex      = df_clean$Sex,
+  Pclass   = df_clean$Pclass
+)
+
+theme_mds <- theme_minimal(base_size = 10) +
+  theme(
+    legend.position = "right",
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+### Zróżnicowanie według zmiennej `Survived`
+
+```{r plot-survived, echo=FALSE, fig.cap="Konfiguracja MDS pasażerów Titanica — kolor według zmiennej Survived."}
+ggplot(mds_df, aes(Dim1, Dim2, color = Survived)) +
+  geom_point(alpha = 0.55, size = 1.6) +
+  scale_color_manual(values = c("0" = "#E74C3C", "1" = "#2980B9"),
+                     labels = c("0 — nie przeżył", "1 — przeżył")) +
+  labs(x = "Wymiar 1", y = "Wymiar 2",
+       title = "MDS — Survived",
+       color = "Survived") +
+  theme_mds
+```
+
+Na wykresie widać **wyraźne dwa skupiska**. Skupisko po lewej stronie zdominowane jest przez pasażerów ocalałych , skupisko po prawej przez zmarłych. Podział nie jest jednak idealny, gdyż w obu skupiskach obecne są obie kategorie. Tworzą się też mniejsze, dodatkowe podgrupy.
+
+### Zróżnicowanie według zmiennej `Sex`
+
+```{r plot-sex, echo=FALSE, fig.cap="Konfiguracja MDS — kolor według płci."}
+ggplot(mds_df, aes(Dim1, Dim2, color = Sex)) +
+  geom_point(alpha = 0.55, size = 1.6) +
+  scale_color_manual(values = c("female" = "#C71585", "male" = "#1F4E79")) +
+  labs(x = "Wymiar 1", y = "Wymiar 2",
+       title = "MDS — Sex",
+       color = "Sex") +
+  theme_mds
+```
+
+Wykres dla zmiennej `Sex` pokazuje **niemal idealny podział**. Po lewej stronie wykresu skupione są obserwacje kobiet, po prawej — mężczyzn. To oznacza, że **dominującym kierunkiem zmienności w przestrzeni Gowera jest właśnie płeć**. Porównując z poprzednim wykresem, widać, że niebieskie skupisko ocalałych pokrywa się w znacznej mierze z różowym skupiskiem kobiet.
+
+### Zróżnicowanie według zmiennej `Pclass`
+
+```{r plot-pclass, echo=FALSE, fig.cap="Konfiguracja MDS — kolor według klasy pasażerskiej."}
+ggplot(mds_df, aes(Dim1, Dim2, color = Pclass)) +
+  geom_point(alpha = 0.6, size = 1.6) +
+  scale_color_manual(values = c("1" = "#117A65", "2" = "#F39C12", "3" = "#7D3C98")) +
+  labs(x = "Wymiar 1", y = "Wymiar 2",
+       title = "MDS — Pclass",
+       color = "Klasa") +
+  theme_mds
+```
+
+W zróżnicowaniu według klasy pasażerskiej ujawnia się **drugi główny kierunek**. Klasy są ułożone w sposób uporządkowany: punkty 1. klasy tworzą podgrupę w jednym obszarze, 3. klasa zdominowała przeciwległy obszar, a klasa 2. lokuje się pomiędzy nimi. Klasa pasażerska tłumaczy strukturę uzupełniająco względem płci. Obie zmienne razem dają widoczne podgrupy na każdym z wykresów.
+
+### Obserwacje odstające
+
+Na wszystkich trzech wykresach pojedyncze punkty znajdują się poza głównymi skupiskami. Po sprawdzeniu danych wejściowych są to zwykle pasażerowie o nietypowych wartościach `Fare` (bardzo drogie bilety) lub bardzo licznych krewnych na pokładzie (`SibSp + Parch`). Ich odrębność nie wynika z błędu, ale z faktu, 
+że po prostu wyróżniają się na tle innych pasażerów.
+
+## Podsumowanie
+
+Niemetryczne MDS na macierzy Gowera dało dwuwymiarową reprezentację o stress równym `r round(stress_pct, 2)`%. Diagram Sheparda potwierdził, że globalna struktura odmienności jest zachowana, lecz indywidualne odległości w 2D należy interpretować ostrożnie.
+
+Konfiguracja punktów ujawnia dwa wyraźne kierunki zróżnicowania pasażerów: Wymiar 1 odpowiada przede wszystkim podziałowi według płci, a Wymiar 2 - według klasy pasażerskiej. Ocaleli grupują się w obszarze kobiet i wyższych klas, co stanowi ślad zasady ewakuowania kobiet i dzieci jako pierwszych, a także pasażerów wyższych klas.`
