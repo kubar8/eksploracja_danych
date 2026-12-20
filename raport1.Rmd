@@ -1,0 +1,200 @@
+---
+title: "Raport"
+subtitle: "Eksploracja danych Lista 1"
+author: "Marcel Kubara,   287344"
+date: "3.04.2026"
+output: 
+  pdf_document:
+    toc: true
+    fig_caption: yes
+    fig_width: 5 
+    fig_height: 4 
+    number_sections: true
+header-includes:
+   - \usepackage[OT4]{polski}
+   - \usepackage[utf8]{inputenc}
+   - \usepackage{graphicx}
+   - \usepackage{float}
+fontsize: 12pt 
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_chunk$set(warning = FALSE, message = FALSE) 
+knitr::opts_chunk$set(fig.pos = "H", out.extra = "", fig.align = "center")
+pdf.options(encoding = 'CP1250') # naprawilo polskie znaki na wykresach
+library(xtable)
+```
+
+# Krótki opis zagadnienia
+
+Celem tego sprawozdania jest przeprowadzenie eksploracji danych dla zbioru dotyczącego klientów firmy telekomunikacyjnej. Analiza skupia się na problemie migracji klientów (ang. churn), czyli procesie rezygnacji użytkowników z usług firmy.
+
+W ramach raportu odpowiemy na pytania dotyczące:
+
+* Charakterystyki klientów (jakie usługi są najpopularniejsze, jacy to klienci).
+
+* Rozkładu zmiennych ilościowych (opłaty, staż) oraz ich powiązań z liczbą rezygnacji.
+
+* Kluczowych czynników odróżniających lojalnych klientów od tych, którzy zrezygnowali z usług.
+
+# Opis analizy
+
+Analiza została przeprowadzona w czterech etapach:
+
+* Przygotowanie danych: Wczytanie zbioru, czyszczenie oraz formatowanie zmiennych (np. konwersja znaczników numerycznych na kategorie).
+
+* Analiza ogólna: Wyznaczenie miar statystycznych dla całego zbioru oraz poznanie struktury zmiennych ilościowych i jakościowych.
+
+* Analiza w grupach: Dogłębne porównanie zachowań klientów z podzialem na to, czy odeszli (Churn='Yes'), czy zostali (Churn='No').
+
+* Podsumowanie: Analiza wyników i wyciągnięcie wniosków.
+
+# Wyniki
+
+W tej części przyjrzymy się dokladnie danym, zwrócimy uwagę na konkretne statystyki i postaramy się odnaleźć zależności i być może przyczyny rezygnacji klientów.
+
+## Przygotowanie danych
+
+Wczytujemy dane, usuwamy identyfikator customerID oraz pozbywamy się ewentualnych braków danych. Dodatkowo zmienną SeniorCitizen (kodowaną jako 0/1) konwertujemy na czytelny, spójny z resztą danych format (Tak/Nie), co ułatwi późniejszą interpretację na wykresach.
+
+```{r przygotowanie_danych, echo=TRUE, eval=TRUE}
+# Wczytanie danych
+dane <- read.csv("WA_Fn-UseC_-Telco-Customer-Churn.csv",
+                 stringsAsFactors = TRUE)
+
+# Usunięcie identyfikatora
+dane <- dane[, -1]
+
+# Przekształcenie zmiennej SeniorCitizen zeby tak jak reszta przyjmowała yes/no
+dane$SeniorCitizen <- as.factor(ifelse(dane$SeniorCitizen == 1, "Yes", "No"))
+
+# Obsługa braków danych
+dane <- na.omit(dane)
+attach(dane)
+
+# Rozmiar zbioru po czyszczeniu
+dim(dane)
+```
+
+
+## Analiza ogólna
+
+Poniższa tabela przedstawia podstawowe statystyki dla kluczowych zmiennych ilościowych: stażu (tenure), opłat miesięcznych (MonthlyCharges) oraz całkowitych (TotalCharges).
+
+```{r analiza_ogolna, echo=TRUE, results='asis'}
+
+staty <- data.frame(
+  Zmienna = c("Staż (tenure)", "Miesięczne opłaty", "Całkowite opłaty"),
+  Minimum = c(min(tenure), min(MonthlyCharges), min(TotalCharges)),
+  Mediana = c(median(tenure), median(MonthlyCharges), median(TotalCharges)),
+  Srednia = c(mean(tenure), mean(MonthlyCharges), mean(TotalCharges)),
+  Max = c(max(tenure), max(MonthlyCharges), max(TotalCharges)),
+  Odch_Std = c(sd(tenure), sd(MonthlyCharges), sd(TotalCharges))
+)
+tab1 <- xtable(staty, digits = 2, 
+               caption = "Wskaźniki sumaryczne zmiennych ilościowych", 
+               label = "tab:tabela1")
+print(tab1, type="latex", table.placement="H", include.rownames=FALSE, 
+      comment=FALSE)
+```
+
+Następnie przyjrzymy się rozkładom zmiennych ilościowych.
+
+```{r analiza_zmienneilosciowe, echo=TRUE, fig.width=6}
+par(mfrow=c(1,2))
+hist(tenure, main="Rozkład stażu klienta", xlab="Miesiące", 
+     col="lightblue", border="white")
+hist(MonthlyCharges, main="Opłaty miesięczne", xlab="USD", 
+     col="lightgreen", border="white")
+```
+
+Warto też sprawdzić preferencje klientów dotyczące usług i płatności (zmienne jakościowe).
+
+```{r analiza_zmiennejakosciowe, echo=TRUE, fig.height=5, fig.cap="Wybierany rodzaj internetu oraz preferowana metoda platności"}
+par(mfrow=c(1,2), mar=c(11, 4, 4, 2) + 0.1)
+
+barplot(table(InternetService), main="Rodzaj Internetu", 
+        col="bisque", las=2)
+barplot(table(PaymentMethod), main="Metoda płatności", 
+        col="bisque", las=2)
+```
+
+**Wnioski ogólne:**
+
+* Na wykresie stażu klientów widać, że grupa klientów z niewielkim stażem (poniżej 10 miesięcy) jest nieproporcjonalnie duża do innych grup.
+
+* Wśród usług dostępu do internetu dominuje technologia światłowodowa (*Fiber optic*).
+
+* Klienci najchętniej opłacają swoje rachunki elektronicznie (Electronic check).
+
+## Analiza z podziałem na grupy
+
+Porównujemy grupy klientów, którzy odeszli (Churn=Yes) i pozostali (Churn=No). Najpierw sprawdzimy zmienne ilościowe.
+
+```{r etap3_wykresy_ilosciowe, fig.cap="Różnice w stażu i opłatach w grupach Churn"}
+par(mfrow=c(1,2))
+boxplot(tenure ~ Churn, data=dane, col=c("lightgray", "tomato"), 
+        main="Staż a Churn", ylab="Staż (m-ce)")
+boxplot(MonthlyCharges ~ Churn, data=dane, col=c("lightgray", "tomato"), 
+        main="Opłaty a Churn", ylab="Opłaty miesięczne ($)")
+```
+
+Klienci rezygnujący (czerwone pudełka) ewidentnie posiadają krótki staż i płacą znacznie wyższe abonamenty. Sprawdźmy teraz, jak odejścia kształtują się w zależności od usług i płatności.
+
+```{r etap3_wykresy_jakosciowe, fig.cap="Odsetek odejść w zależności od Internetu i Płatności", fig.width=6, fig.height=7}
+par(mfrow=c(2,2), mar=c(11, 4, 3, 4))
+
+par(las=1)
+spineplot(Churn ~ InternetService, col=c("lightgreen", "tomato"), 
+          main="Internet vs Churn", xlab="", ylab="")
+
+par(las=2, cex.axis=0.8)
+spineplot(Churn ~ PaymentMethod, col=c("lightgreen", "tomato"), 
+          main="Płatność vs Churn", xlab="", ylab="")
+
+spineplot(Churn ~ Contract, col=c("lightgreen", "tomato"), 
+          main="Umowa vs Churn", xlab="", ylab="")
+
+par(cex.axis=1, las=1)
+spineplot(Churn ~ SeniorCitizen, col=c("lightgreen", "tomato"), 
+          main="Senior vs Churn", xlab="", ylab="")
+```
+
+Okazuje się, że posiadanie światłowodu (Fiber optic) oraz płacenie elektronicznym czekiem wiąże się ze znacznie większym procentem odejść.
+
+Na koniec spójrzmy na rozrzut wszystkich klientów w przestrzeni (Staż vs Opłaty) z zaznaczeniem kolorem tych, którzy odeszli.
+
+```{r etap3_scatter, fig.cap="Zależność stażu i opłat z uwzględnieniem odejść (Czerwony = Odejście)", fig.width=6, fig.height=5}
+par(mfrow=c(1,1), mar=c(5, 4, 6, 2))
+plot(tenure, MonthlyCharges, 
+     col = ifelse(Churn == "Yes", 
+                  rgb(1, 0, 0, 0.4), 
+                  rgb(0.5, 0.5, 0.5, 0.2)),
+     pch = 16, xlab = "Staż (miesiące)", ylab = "Opłaty miesięczne",
+     main = "Rozkład klientów")
+
+legend("top", inset=c(0, -0.15), xpd=TRUE, 
+       legend=c("Odszedł (Yes)", "Został (No)"),
+       col=c(rgb(1, 0, 0, 0.8), rgb(0.5, 0.5, 0.5, 0.8)), 
+       pch=16, bty="n", horiz=TRUE)
+```
+
+Zauważalne jest ogromne nagromadzenie czerwonych punktów w lewym górnym rogu. Oznacza to, że migrują głównie nowi klienci płacący wysokie rachunki (od 70$ wzwyż).
+
+Największe zróżnicowanie widać w zmiennej tenure (osoby odchodzące mają znacznie krótszy staż) oraz w typie umowy (Contract). Klienci z umowami miesięcznymi odchodzą znacznie częściej niż ci z kontraktami dwuletnimi.
+
+## Podsumowanie
+Na podstawie rozbudowanej analizy sformułowano następujące wnioski:
+
+* Profil klienta odchodzącego (Churn = Yes): Najczęściej jest to nowy użytkownik (staż poniżej 10-15 miesięcy), który zdecydował się na droższy pakiet internetu światłowodowego (Fiber optic) i płaci metodą mało zautomatyzowaną (Electronic check). Dodatkowo, jak pokazały wcześniejsze analizy, często posiada umowy z miesiąca na miesiąc.
+
+* Kluczowe czynniki rezygnacji: Lewy górny róg wykresu rozrzutu dobitnie udowadnia, że wysokie opłaty przy krótkim stażu to główny motor napędowy ucieczki do konkurencji. Internet światłowodowy, choć jest nowoczesną usługą, generuje najwięcej rezygnacji. Być może z powodu ukrytych kosztów, braku stabilności u tego konkretnego operatora.
+
+Rekomendacje biznesowe:
+
+* Zabezpieczenie nowicjuszy: Wprowadzenie tańszych "pakietów startowych" na pierwsze pół roku dla osób wybierających światłowód.
+
+* Migracja płatności: Klienci korzystający z automatycznych form płatności (np. z karty kredytowej) odchodzą znacznie rzadziej. Warto zaproponować zniżkę za podpięcie karty płatniczej.
+
+* Weryfikacja światłowodu: Firma powinna przeanalizować powody, dla których posiadacze światłowody są tak skłonni do odejścia. Powodem może być np. awaryjność techniczna lub zły stosunek jakości do ceny.
